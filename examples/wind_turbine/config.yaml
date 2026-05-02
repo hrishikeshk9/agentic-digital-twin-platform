@@ -1,0 +1,44 @@
+asset_id: turbine-042
+asset_type: wind_turbine
+rated_power_kw: 2500.0
+
+kafka:
+  topic: sensor.turbine-042
+  bootstrap_servers: kafka:9092
+
+sensors:
+  vibration_mm_s:
+    unit: mm/s
+    normal_range: [0.5, 6.0]
+    alarm_threshold: 7.1       # ISO 10816-3 alarm limit
+    trip_threshold: 11.2
+  bearing_temp_c:
+    unit: degC
+    normal_range: [40.0, 80.0]
+    alarm_threshold: 95.0
+    trip_threshold: 110.0
+  rpm:
+    unit: rpm
+    normal_range: [800.0, 1800.0]
+    rated: 1500.0
+  actual_power_kw:
+    unit: kW
+    normal_range: [0.0, 2500.0]
+  lubrication_flow_lpm:
+    unit: L/min
+    normal_range: [1.5, 3.0]
+    alarm_threshold: 1.0
+  gearbox_oil_temp_c:
+    unit: degC
+    normal_range: [45.0, 75.0]
+    alarm_threshold: 88.0
+
+physics_model:
+  class: TurbinePhysicsConstraints
+  rom_path: models/turbine-042-rom-latest
+  ood_residual_threshold: 0.15
+
+agent:
+  monitor_interval_s: 5
+  approval_threshold: 0.70
+  llm_model: claude-3-5-sonnet-20241022

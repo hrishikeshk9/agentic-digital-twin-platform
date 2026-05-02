@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: twin-agent
+  namespace: digital-twin
+  labels:
+    app: twin-agent
+spec:
+  replicas: 1       # One agent per asset — StatefulSet for multi-asset production
+  selector:
+    matchLabels:
+      app: twin-agent
+  template:
+    metadata:
+      labels:
+        app: twin-agent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+    spec:
+      serviceAccountName: twin-agent
+      containers:
+        - name: agent
+          image: your-registry/twin-agent:latest
+          command: ["run-twin"]
+          ports:
+            - name: metrics
+              containerPort: 8000
+          env:
+            - name: ASSET_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['asset-id']  # Set per-asset via label
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: anthropic-credentials
+                  key: api-key
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: kafka.kafka.svc.cluster.local:9092
+            - name: SCHEMA_REGISTRY_URL
+              value: http://schema-registry.kafka.svc.cluster.local:8081
+            - name: ICEBERG_REST_URL
+              value: http://iceberg-rest.data.svc.cluster.local:8182
+            - name: ANTHROPIC_MODEL
+              value: claude-3-5-sonnet-20241022
+            - name: LOG_LEVEL
+              value: INFO
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          volumeMounts:
+            - name: model-cache
+              mountPath: /app/models
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: twin-model-cache
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: twin-agent
+  namespace: digital-twin
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/twin-agent-role
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: twin-agent
+  namespace: digital-twin
+spec:
+  selector:
+    app: twin-agent
+  ports:
+    - name: metrics
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: twin-model-cache
+  namespace: digital-twin
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: gp3

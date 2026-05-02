@@ -1,0 +1,198 @@
+version: "3.9"
+
+# Local development stack for agentic-digital-twin-platform.
+# Brings up: Kafka + Schema Registry, Flink, Iceberg REST catalog,
+#            Dagster, and the twin agent for a single simulated turbine.
+#
+# Start:  docker compose up -d
+# Logs:   docker compose logs -f twin-agent
+# Stop:   docker compose down -v
+
+services:
+
+  # ─── Kafka + Schema Registry ────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 24
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "kafka:9092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+
+  # ─── Sensor simulator (produces synthetic turbine readings) ─────────────
+  sensor-simulator:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.simulator
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      ASSET_ID: turbine-042
+      TOPIC: sensor.turbine-042
+      EVENTS_PER_SECOND: "20"
+      ANOMALY_INJECT_INTERVAL_S: "120"  # inject an anomaly every 2 minutes for demo
+    restart: unless-stopped
+
+  # ─── Apache Iceberg REST catalog (MinIO-backed) ─────────────────────────
+  minio:
+    image: minio/minio:RELEASE.2024-01-01T16-36-33Z
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  iceberg-rest:
+    image: tabulario/iceberg-rest:0.10.0
+    depends_on:
+      minio:
+        condition: service_healthy
+    ports:
+      - "8182:8182"
+    environment:
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_ACCESS__KEY__ID: minioadmin
+      CATALOG_S3_SECRET__ACCESS__KEY: minioadmin
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+
+  # ─── Dagster pipeline orchestration ─────────────────────────────────────
+  dagster-postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: dagster
+      POSTGRES_USER: dagster
+      POSTGRES_PASSWORD: dagster
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dagster"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  dagster-webserver:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.dagster
+    command: dagster-webserver -h 0.0.0.0 -p 3000
+    ports:
+      - "3000:3000"
+    depends_on:
+      dagster-postgres:
+        condition: service_healthy
+    environment:
+      DAGSTER_POSTGRES_HOST: dagster-postgres
+      DAGSTER_POSTGRES_DB: dagster
+      DAGSTER_POSTGRES_USER: dagster
+      DAGSTER_POSTGRES_PASSWORD: dagster
+      ICEBERG_REST_URL: http://iceberg-rest:8182
+    volumes:
+      - ./dagster_jobs:/opt/dagster/app/dagster_jobs
+      - ./src:/opt/dagster/app/src
+
+  dagster-daemon:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.dagster
+    command: dagster-daemon run
+    depends_on:
+      dagster-postgres:
+        condition: service_healthy
+    environment:
+      DAGSTER_POSTGRES_HOST: dagster-postgres
+      DAGSTER_POSTGRES_DB: dagster
+      DAGSTER_POSTGRES_USER: dagster
+      DAGSTER_POSTGRES_PASSWORD: dagster
+    volumes:
+      - ./dagster_jobs:/opt/dagster/app/dagster_jobs
+      - ./src:/opt/dagster/app/src
+    restart: unless-stopped
+
+  # ─── Agentic twin (LangGraph orchestrator) ──────────────────────────────
+  twin-agent:
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.agent
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_started
+    environment:
+      ASSET_ID: turbine-042
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      ICEBERG_REST_URL: http://iceberg-rest:8182
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      ANTHROPIC_MODEL: claude-3-5-sonnet-20241022
+      LOG_LEVEL: INFO
+    volumes:
+      - ./models:/app/models   # Mount local model directory for ROM checkpoints
+    restart: unless-stopped
+
+  # ─── Observability ──────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
